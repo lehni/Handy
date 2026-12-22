@@ -1,4 +1,3 @@
-use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use strsim::levenshtein;
@@ -32,8 +31,8 @@ fn build_custom_word_match_keys(word: &str, word_index: usize) -> Vec<CustomWord
     let mut keys = Vec::with_capacity(2);
 
     // The fallback matcher is intentionally limited to ASCII terms. Its
-    // whitespace tokenization and Soundex scoring are not suitable for CJK
-    // scripts. Unicode custom words remain available to models that accept
+    // whitespace tokenization and edit-distance scoring are not suitable for
+    // CJK scripts. Unicode custom words remain available to models that accept
     // them as native decode prompts; they are simply skipped by this fallback.
     if is_supported_fuzzy_key(&primary_key) {
         keys.push(CustomWordMatchKey {
@@ -59,14 +58,10 @@ fn is_supported_fuzzy_key(key: &str) -> bool {
     !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-fn supports_soundex(key: &str) -> bool {
-    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphabetic())
-}
-
 /// Finds the best matching custom word for a candidate string
 ///
-/// Uses Levenshtein distance and Soundex phonetic matching to find
-/// the best match above the given threshold.
+/// Uses Levenshtein distance, normalized by length, to find the closest match
+/// below the given threshold.
 ///
 /// # Arguments
 /// * `candidate` - The cleaned/lowercased candidate string to match
@@ -104,29 +99,16 @@ fn find_best_match<'a>(
 
         // Calculate Levenshtein distance (normalized by length)
         let levenshtein_dist = levenshtein(candidate, &custom_word_key.key);
-        let levenshtein_score = if max_len > 0.0 {
+        let score = if max_len > 0.0 {
             levenshtein_dist as f64 / max_len
         } else {
             1.0
         };
 
-        // Soundex is an English/ASCII phonetic algorithm. Numeric terms can
-        // still use edit distance, but must not receive a phonetic boost.
-        let phonetic_match = supports_soundex(candidate)
-            && supports_soundex(&custom_word_key.key)
-            && soundex(candidate, &custom_word_key.key);
-
-        // Combine scores: favor phonetic matches, but also consider string similarity
-        let combined_score = if phonetic_match {
-            levenshtein_score * 0.3 // Give significant boost to phonetic matches
-        } else {
-            levenshtein_score
-        };
-
         // Accept if the score is good enough (configurable threshold)
-        if combined_score < threshold && combined_score < best_score {
+        if score < threshold && score < best_score {
             best_match = Some(&custom_words[custom_word_key.word_index]);
-            best_score = combined_score;
+            best_score = score;
         }
     }
 
@@ -138,7 +120,6 @@ fn find_best_match<'a>(
 /// This function corrects words in the input text by finding the best matches
 /// from a list of custom words using a combination of:
 /// - Levenshtein distance for string similarity
-/// - Soundex phonetic matching for pronunciation similarity
 /// - N-gram matching for multi-word speech artifacts (e.g., "Charge B" -> "ChargeBee")
 ///
 /// # Arguments
@@ -168,9 +149,8 @@ pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -
         let mut best_match: Option<(usize, &String, f64)> = None;
 
         // Consider n-grams up to three words and choose the closest match. A
-        // longest-first match can consume a following ordinary word when both
-        // candidates happen to share a Soundex code (for example,
-        // "Charge B, che" matching "ChargeBee").
+        // longest-first match can consume a following ordinary word (for
+        // example, "Charge B, che" matching "ChargeBee").
         for n in (1..=3).rev() {
             if i + n > words.len() {
                 continue;
@@ -875,6 +855,23 @@ mod tests {
         let custom_words = vec!["Handy".to_string()];
         let result = apply_custom_words(text, &custom_words, 0.5);
         assert_eq!(result, "「Handy。」");
+    }
+
+    #[test]
+    fn test_apply_custom_words_keeps_words_that_only_sound_alike() {
+        // These sound a bit like "lineto" but are spelled too differently.
+        let text = "limit lint lined lent Linda";
+        let custom_words = vec!["lineto".to_string()];
+        let result = apply_custom_words(text, &custom_words, 0.18);
+        assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_apply_custom_words_still_matches_close_spellings() {
+        let text = "line to and linetto";
+        let custom_words = vec!["lineto".to_string()];
+        let result = apply_custom_words(text, &custom_words, 0.18);
+        assert_eq!(result, "lineto and lineto");
     }
 
     #[test]
